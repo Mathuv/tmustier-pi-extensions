@@ -36,7 +36,7 @@ type SavedRecap = {
 type RecapThinking = keyof typeof RECAP_THINKING_BUDGETS;
 
 type RecapSettings = {
-	model?: string;
+	model?: { provider: string; model: string };
 	thinking?: RecapThinking;
 };
 
@@ -74,7 +74,9 @@ const FOCUS_DISABLE = "\x1b[?1004l";
 const FOCUS_IN_SEQ = "\x1b[I";
 const FOCUS_OUT_SEQ = "\x1b[O";
 
-function loadRecapSettings(): { settings: RecapSettings; problems: string[] } {
+function loadRecapSettings(
+	registry: Pick<ExtensionContext["modelRegistry"], "find">,
+): { settings: RecapSettings; problems: string[] } {
 	const settings: RecapSettings = {};
 	const problems: string[] = [];
 	const file = join(getAgentDir(), RECAP_SETTINGS_FILE);
@@ -108,7 +110,11 @@ function loadRecapSettings(): { settings: RecapSettings; problems: string[] } {
 			"provider" in model && typeof model.provider === "string" && model.provider.length > 0 &&
 			"model" in model && typeof model.model === "string" && model.model.length > 0
 		) {
-			settings.model = `${model.provider}/${model.model}`;
+			settings.model = { provider: model.provider, model: model.model };
+			// Keep the model because a provider can add it after the session start.
+			if (registry.find(model.provider, model.model) === undefined) {
+				problems.push(`model ${model.provider}/${model.model} is not known to Pi`);
+			}
 		} else {
 			problems.push("model must have non-empty provider and model strings");
 		}
@@ -244,12 +250,16 @@ export function hasMeaningfulActivity(entries: ProjectedSessionEntry[]): boolean
 export function selectRecapModel(
 	activeModel: Model | undefined,
 	overrideSpec: string | undefined,
+	fileModel: RecapSettings["model"],
 	registry: Pick<ExtensionContext["modelRegistry"], "find" | "getAvailable">,
 ): Model | undefined {
 	if (overrideSpec) {
 		const slash = overrideSpec.indexOf("/");
 		if (slash <= 0) return activeModel;
 		return registry.find(overrideSpec.slice(0, slash), overrideSpec.slice(slash + 1)) ?? activeModel;
+	}
+	if (fileModel) {
+		return registry.find(fileModel.provider, fileModel.model) ?? activeModel;
 	}
 	if (!activeModel) return undefined;
 
@@ -267,10 +277,11 @@ async function generateRecap(
 	recapContext: RecapContext,
 	ctx: ExtensionContext,
 	overrideSpec: string | undefined,
+	fileModel: RecapSettings["model"],
 	thinking: RecapThinking | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<SavedRecap | undefined> {
-	const model = selectRecapModel(ctx.model, overrideSpec, ctx.modelRegistry);
+	const model = selectRecapModel(ctx.model, overrideSpec, fileModel, ctx.modelRegistry);
 	if (!model) return undefined;
 
 	// Ambient-auth providers can succeed without returning an API key.
@@ -506,8 +517,8 @@ export default function (pi: ExtensionAPI) {
 		if (showStatus) ctx.ui.setStatus(RECAP_KEY, ctx.ui.theme.fg("dim", "✦ drafting recap…"));
 
 		try {
-			const override = String(pi.getFlag("recap-model") ?? "").trim() || recapSettings.model;
-			const recap = await generateRecap(recapContext, ctx, override, recapSettings.thinking, controller.signal);
+			const override = String(pi.getFlag("recap-model") ?? "").trim() || undefined;
+			const recap = await generateRecap(recapContext, ctx, override, recapSettings.model, recapSettings.thinking, controller.signal);
 			if (!recap || controller.signal.aborted) return;
 			const currentContext = buildRecapContext(
 				ctx.sessionManager.buildSessionProjection().entries,
@@ -689,7 +700,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (event, ctx) => {
 		attachFocusReporting(ctx);
-		const { settings, problems } = loadRecapSettings();
+		const { settings, problems } = loadRecapSettings(ctx.modelRegistry);
 		recapSettings = settings;
 		if (ctx.hasUI && problems.length > 0) {
 			ctx.ui.notify(`session-recap: ${RECAP_SETTINGS_FILE}: ${problems.join("; ")}`, "warning");

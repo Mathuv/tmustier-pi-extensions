@@ -66,7 +66,7 @@ Custom providers work when they use a built-in pi-ai API type. Pi-only custom ha
 ### Pi package manager
 
 ```bash
-pi install git:github.com/tmustier/pi-extensions
+pi install git:github.com/Mathuv/tmustier-pi-extensions
 ```
 
 Filter to just this extension in `~/.pi/agent/settings.json`:
@@ -75,12 +75,15 @@ Filter to just this extension in `~/.pi/agent/settings.json`:
 {
   "packages": [
     {
-      "source": "git:github.com/tmustier/pi-extensions",
-      "extensions": ["session-recap/index.ts"]
+      "source": "git:github.com/Mathuv/tmustier-pi-extensions",
+      "extensions": ["session-recap/index.ts"],
+      "skills": []
     }
   ]
 }
 ```
+
+If you also load `git:github.com/tmustier/pi-extensions`, add `"-session-recap/index.ts"` to the `extensions` list of that entry. If that entry has no `extensions` list, give it one with only this item.
 
 ### Local clone
 
@@ -116,9 +119,11 @@ Use `~/.pi/agent/session-recap.json`. If you set `PI_CODING_AGENT_DIR`, use `ses
 | Key | Description |
 |---|---|
 | `model` | Fixed recap model. Set `provider` to the provider name and `model` to the model ID. |
-| `thinking` | Recap reasoning level: `minimal`, `low`, `medium`, or `high`. The default is off. The setting has no effect on models without reasoning support. With reasoning on, the token cap is 256 plus 1024, 2048, 8192, or 16384, respectively. The cap does not exceed the model's output limit. |
+| `thinking` | Recap reasoning level: `minimal`, `low`, `medium`, or `high`. The default is off. The setting has no effect on models without reasoning support. With reasoning on, the extension asks pi-ai for at most 256 plus 1024, 2048, 8192, or 16384 output tokens, respectively. The request does not exceed the model's output limit. For Claude models without adaptive thinking, pi-ai adds the thinking budget again on the `anthropic-messages` and `bedrock-converse-stream` APIs. |
 
-The extension reads the file at each session start. Run `/reload` to apply an edit. The extension ignores invalid values and shows one warning. It ignores other keys without a warning. If the model is not in the registry, the extension uses the session model.
+The extension reads the file at each session start. Run `/reload` to apply an edit. The extension ignores invalid values and shows one warning. It ignores other keys without a warning.
+
+If Pi does not know the model at session start, the warning names the model. Without `--recap-model`, the session model then drafts the recap. The extension makes this check also when `--recap-model` is set. If a provider adds the model later, the extension uses the model from then on.
 
 The extension does not read a per-project file because the recap model receives the transcript.
 

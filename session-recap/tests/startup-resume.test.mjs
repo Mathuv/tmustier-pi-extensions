@@ -150,11 +150,11 @@ test("session-recap.json sets the recap model", async (t) => {
 	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
 	const flagModel = { ...ctx.model, provider: "flag", id: "flag-model" };
 	const router = { ...ctx.model, provider: "router", id: "openai/gpt-x" };
-	const models = [fixed, flagModel, router];
+	const slashProvider = { ...ctx.model, provider: "router/openai", id: "gpt-x" };
+	const models = [fixed, flagModel, router, slashProvider];
 	const rows = [
 		{ name: "file model", file: fixedSettings, expected: fixed },
-		{ name: "file removed", expected: ctx.model },
-		{ name: "no file", expected: ctx.model },
+		{ name: "file removed", fileBefore: fixedSettings, expected: ctx.model },
 		{ name: "automatic recap disabled", file: fixedSettings, disabled: true, expected: fixed },
 		{ name: "flag wins", file: fixedSettings, flag: "flag/flag-model", expected: flagModel },
 		{
@@ -162,17 +162,26 @@ test("session-recap.json sets the recap model", async (t) => {
 			file: '{"model":{"provider":"router","model":"openai/gpt-x"}}',
 			expected: router,
 		},
+		{
+			name: "provider with a slash",
+			file: '{"model":{"provider":"router/openai","model":"gpt-x"}}',
+			expected: slashProvider,
+		},
 		{ name: "model not in the registry", file: fixedSettings, unregistered: true, expected: ctx.model },
 	];
 
 	for (const row of rows) {
-		writeSettings(row.file);
 		pi.flags.set("recap-model", row.flag ?? "");
 		pi.flags.set("recap-disable", row.disabled ?? false);
 		ctx.modelRegistry.find = (provider, id) => {
 			if (row.unregistered) return undefined;
 			return models.find((model) => model.provider === provider && model.id === id);
 		};
+		if (row.fileBefore !== undefined) {
+			writeSettings(row.fileBefore);
+			pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		}
+		writeSettings(row.file);
 		lastRequest = undefined;
 		pi.saved.length = 0;
 
@@ -191,15 +200,34 @@ test("invalid session-recap.json settings are ignored with one warning", async (
 	const { ctx } = makeCtx(history);
 	ctx.model.reasoning = true;
 	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
-	ctx.modelRegistry.find = (provider, id) => provider === fixed.provider && id === fixed.id ? fixed : undefined;
+	const late = { ...fixed, id: "late-model" };
+	let lateKnown = false;
+	ctx.modelRegistry.find = (provider, id) => {
+		if (provider === fixed.provider && id === fixed.id) return fixed;
+		if (lateKnown && provider === late.provider && id === late.id) return late;
+		return undefined;
+	};
+	const unknownSettings = '{"model":{"provider":"fixed","model":"unknown-model"}}';
 	const notifications = [];
 	ctx.ui.notify = (message, type) => notifications.push({ message, type });
 	const rows = [
 		{ name: "invalid JSON", file: "{", warnings: 1, expected: ctx.model },
 		{ name: "not an object", file: "[]", warnings: 1, expected: ctx.model },
 		{ name: "`model` is a string", file: '{"model":"fixed/fixed-model"}', warnings: 1, expected: ctx.model },
-		{ name: "`model` without `model`", file: '{"model":{"provider":"fixed"}}', warnings: 1, expected: ctx.model },
-		{ name: "empty provider", file: '{"model":{"provider":"","model":"fixed-model"}}', warnings: 1, expected: ctx.model },
+		{
+			name: "`model` without `model`",
+			file: '{"model":{"provider":"fixed"}}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model must have non-empty provider and model strings",
+			expected: ctx.model,
+		},
+		{
+			name: "empty provider",
+			file: '{"model":{"provider":"","model":"fixed-model"}}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model must have non-empty provider and model strings",
+			expected: ctx.model,
+		},
 		{ name: "symlink loop", symlinkLoop: true, warnings: 1, expected: ctx.model },
 		{
 			name: "other key",
@@ -225,21 +253,62 @@ test("invalid session-recap.json settings are ignored with one warning", async (
 			expected: ctx.model,
 			reasoning: "low",
 		},
+		{
+			name: "known file model, invalid thinking",
+			file: '{"model":{"provider":"fixed","model":"fixed-model"},"thinking":"bad"}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: thinking must be one of: minimal, low, medium, high",
+			expected: fixed,
+		},
+		{
+			name: "unknown file model",
+			file: unknownSettings,
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi",
+			expected: ctx.model,
+		},
+		{
+			name: "unknown file model and a second problem",
+			file: '{"model":{"provider":"fixed","model":"unknown-model"},"thinking":"bad"}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi; thinking must be one of: minimal, low, medium, high",
+			expected: ctx.model,
+		},
+		{ name: "unknown file model, no UI", file: unknownSettings, warnings: 0, hasUI: false },
+		{
+			name: "unknown file model, flag set",
+			file: unknownSettings,
+			flag: "fixed/fixed-model",
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi",
+			expected: fixed,
+		},
+		{
+			name: "file model known after the session start",
+			file: '{"model":{"provider":"fixed","model":"late-model"}}',
+			warnings: 1,
+			expected: late,
+		},
 	];
 
 	for (const row of rows) {
 		writeSettings(row.file, row.symlinkLoop);
+		pi.flags.set("recap-model", row.flag ?? "");
 		ctx.hasUI = row.hasUI ?? true;
 		lastRequest = undefined;
 		notifications.length = 0;
 
+		lateKnown = false;
 		assert.doesNotThrow(() => pi.emit("session_start", { type: "session_start", reason: "new" }, ctx), row.name);
+		assert.equal(notifications.length, row.warnings, `${row.name}: warning count at session start`);
+		lateKnown = true;
 		await pi.commands.get("recap").handler("", ctx);
 
-		assert.equal(notifications.length, row.warnings, `${row.name}: warning count`);
+		assert.equal(notifications.length, row.warnings, `${row.name}: warning count after /recap`);
 		for (const { message, type } of notifications) {
 			assert.equal(type, "warning", `${row.name}: warning type`);
 			assert.match(message, /session-recap\.json/, `${row.name}: warning message`);
+			if (row.message !== undefined) assert.equal(message, row.message, `${row.name}: warning message`);
 		}
 		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
 		assert.equal(lastRequest?.options.reasoning, row.reasoning, `${row.name}: reasoning`);
