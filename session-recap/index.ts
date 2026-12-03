@@ -33,8 +33,11 @@ type SavedRecap = {
 	model: string;
 };
 
+type RecapThinking = keyof typeof RECAP_THINKING_BUDGETS;
+
 type RecapSettings = {
 	model?: string;
+	thinking?: RecapThinking;
 };
 
 const RECAP_KEY = "session-recap";
@@ -45,6 +48,9 @@ const DEFAULT_IDLE_SECONDS = 120;
 const ANTHROPIC_RECAP_MODEL = "claude-haiku-5-5";
 const GPT_MODEL_ID = /(?:^|\/)gpt-/;
 const LUNA_RECAP_MODEL = /(?:^|\/)gpt-6-luna(?:$|[@:])/;
+
+// The pi-ai package index does not export DEFAULT_THINKING_BUDGETS from api/simple-options.js.
+const RECAP_THINKING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384 };
 
 // Debounce after a turn ends while blurred, so mid-loop turn_ends (which are
 // immediately followed by the next turn_start) don't trigger drafts.
@@ -105,6 +111,15 @@ function loadRecapSettings(): { settings: RecapSettings; problems: string[] } {
 			settings.model = `${model.provider}/${model.model}`;
 		} else {
 			problems.push("model must have non-empty provider and model strings");
+		}
+	}
+
+	if ("thinking" in data) {
+		const thinking = data.thinking;
+		if (typeof thinking === "string" && Object.hasOwn(RECAP_THINKING_BUDGETS, thinking)) {
+			settings.thinking = thinking as RecapThinking;
+		} else {
+			problems.push(`thinking must be one of: ${Object.keys(RECAP_THINKING_BUDGETS).join(", ")}`);
 		}
 	}
 	return { settings, problems };
@@ -252,6 +267,7 @@ async function generateRecap(
 	recapContext: RecapContext,
 	ctx: ExtensionContext,
 	overrideSpec: string | undefined,
+	thinking: RecapThinking | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<SavedRecap | undefined> {
 	const model = selectRecapModel(ctx.model, overrideSpec, ctx.modelRegistry);
@@ -294,10 +310,18 @@ async function generateRecap(
 
 	let response;
 	try {
-		// Recaps never need reasoning; skipping it keeps each away-timer fire cheap.
-		response = NEEDS_EXPLICIT_REASONING_OFF.has(model.api)
-			? await complete(requestModel, context, { ...options, reasoningEffort: "none" })
-			: await completeSimple(requestModel, context, options);
+		// Use reasoning only if the user sets a level and the model supports it.
+		if (thinking && model.reasoning) {
+			response = await completeSimple(requestModel, context, {
+				...options,
+				reasoning: thinking,
+				maxTokens: Math.min(options.maxTokens + RECAP_THINKING_BUDGETS[thinking], model.maxTokens),
+			});
+		} else if (NEEDS_EXPLICIT_REASONING_OFF.has(model.api)) {
+			response = await complete(requestModel, context, { ...options, reasoningEffort: "none" });
+		} else {
+			response = await completeSimple(requestModel, context, options);
+		}
 	} catch (err) {
 		// completeSimple cannot route custom handlers registered only inside Pi.
 		if (err instanceof Error && err.message.startsWith("No API provider registered for api:")) {
@@ -483,7 +507,7 @@ export default function (pi: ExtensionAPI) {
 
 		try {
 			const override = String(pi.getFlag("recap-model") ?? "").trim() || recapSettings.model;
-			const recap = await generateRecap(recapContext, ctx, override, controller.signal);
+			const recap = await generateRecap(recapContext, ctx, override, recapSettings.thinking, controller.signal);
 			if (!recap || controller.signal.aborted) return;
 			const currentContext = buildRecapContext(
 				ctx.sessionManager.buildSessionProjection().entries,

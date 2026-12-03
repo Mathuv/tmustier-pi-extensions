@@ -4,6 +4,7 @@
 
 ### Added
 - Set a fixed recap model with `model` in the user-level `session-recap.json` file. The `--recap-model` flag takes precedence.
+- Set the recap reasoning level with `thinking` in the user-level `session-recap.json` file. Reasoning stays off by default.
 
 ## [0.6.1] - 2026-11-02
 

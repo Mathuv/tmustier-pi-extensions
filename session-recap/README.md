@@ -55,7 +55,7 @@ The extension selects the recap model in this order:
 4. GPT-6 Luna when the active model is GPT and its provider offers Luna.
 5. The currently active model otherwise.
 
-The recap sends no system prompt, no tools and no Agent Skills, and never writes to the prompt cache. Pi saves its system prompt and tools in the session as `system` messages; the recap leaves those out and sends only the conversation. Reasoning is always off: most APIs disable thinking when no reasoning level is requested, and Codex models are sent an explicit `reasoningEffort: "none"` because they would otherwise fall back to the server-side default.
+The recap sends no system prompt, no tools and no Agent Skills, and never writes to the prompt cache. Pi saves its system prompt and tools in the session as `system` messages; the recap leaves those out and sends only the conversation. Reasoning is off unless you set `thinking`. When reasoning is off, the extension sends Codex models `reasoningEffort: "none"` to prevent use of the server-side default.
 
 It uses a 30-message window from Pi's current projected context, plus the earliest non-omitted user request on the active branch and the latest active compaction or branch summary. Context edits to that request are honoured, including replacement and omission. Large initial requests and tool results retain their beginning and end.
 
@@ -116,6 +116,7 @@ Use `~/.pi/agent/session-recap.json`. If you set `PI_CODING_AGENT_DIR`, use `ses
 | Key | Description |
 |---|---|
 | `model` | Fixed recap model. Set `provider` to the provider name and `model` to the model ID. |
+| `thinking` | Recap reasoning level: `minimal`, `low`, `medium`, or `high`. The default is off. The setting has no effect on models without reasoning support. With reasoning on, the token cap is 256 plus 1024, 2048, 8192, or 16384, respectively. The cap does not exceed the model's output limit. |
 
 The extension reads the file at each session start. Run `/reload` to apply an edit. The extension ignores invalid values and shows one warning. It ignores other keys without a warning. If the model is not in the registry, the extension uses the session model.
 

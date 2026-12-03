@@ -29,19 +29,23 @@ const API = "recap-startup-test";
 let requests = 0;
 let lastRequest;
 
-function stubStream(model, _context, options) {
-	requests++;
-	lastRequest = { model, options };
-	return {
-		result: async () => ({
-			role: "assistant",
-			content: [{ type: "text", text: "Fixing the bridge integration. Next: rerun the suite." }],
-			stopReason: "stop",
-		}),
+function stubStream(kind) {
+	return (model, _context, options) => {
+		requests++;
+		lastRequest = { kind, model, options };
+		return {
+			result: async () => ({
+				role: "assistant",
+				content: [{ type: "text", text: "Fixing the bridge integration. Next: rerun the suite." }],
+				stopReason: "stop",
+			}),
+		};
 	};
 }
 
-registerApiProvider({ api: API, stream: stubStream, streamSimple: stubStream });
+for (const api of [API, "openai-codex-responses"]) {
+	registerApiProvider({ api, stream: stubStream("stream"), streamSimple: stubStream("streamSimple") });
+}
 
 function makePi() {
 	const handlers = new Map();
@@ -185,6 +189,7 @@ test("invalid session-recap.json settings are ignored with one warning", async (
 	const pi = makePi();
 	sessionRecap(pi);
 	const { ctx } = makeCtx(history);
+	ctx.model.reasoning = true;
 	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
 	ctx.modelRegistry.find = (provider, id) => provider === fixed.provider && id === fixed.id ? fixed : undefined;
 	const notifications = [];
@@ -204,6 +209,22 @@ test("invalid session-recap.json settings are ignored with one warning", async (
 		},
 		{ name: "no file", warnings: 0, expected: ctx.model },
 		{ name: "no UI", file: "{", warnings: 0, hasUI: false },
+		{
+			name: "level outside the list",
+			file: '{"thinking":"xhigh"}',
+			warnings: 1,
+			expected: ctx.model,
+			maxTokens: 256,
+		},
+		{ name: "inherited key", file: '{"thinking":"toString"}', warnings: 1, expected: ctx.model },
+		{ name: "two problems", file: '{"model":"bad","thinking":["low"]}', warnings: 1, expected: ctx.model },
+		{
+			name: "one problem, one valid value",
+			file: '{"model":"bad","thinking":"low"}',
+			warnings: 1,
+			expected: ctx.model,
+			reasoning: "low",
+		},
 	];
 
 	for (const row of rows) {
@@ -221,6 +242,65 @@ test("invalid session-recap.json settings are ignored with one warning", async (
 			assert.match(message, /session-recap\.json/, `${row.name}: warning message`);
 		}
 		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
+		assert.equal(lastRequest?.options.reasoning, row.reasoning, `${row.name}: reasoning`);
+		if (row.maxTokens !== undefined) {
+			assert.equal(lastRequest?.options.maxTokens, row.maxTokens, `${row.name}: maxTokens`);
+		}
+	}
+});
+
+test("the thinking setting turns reasoning on and raises the token cap", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model", reasoning: true, maxTokens: 4096 };
+	const rows = [
+		{ name: "minimal", thinking: "minimal", expectedReasoning: "minimal", expectedMaxTokens: 1280 },
+		{ name: "low", thinking: "low", expectedReasoning: "low", expectedMaxTokens: 2304 },
+		{ name: "medium", thinking: "medium", expectedReasoning: "medium", expectedMaxTokens: 8448 },
+		{ name: "high", thinking: "high", expectedReasoning: "high", expectedMaxTokens: 16640 },
+		{
+			name: "cap at the model limit",
+			thinking: "high",
+			fileModel: fixed,
+			reasoning: false,
+			expectedReasoning: "high",
+			expectedMaxTokens: 4096,
+		},
+		{ name: "model without reasoning", thinking: "low", reasoning: false, expectedMaxTokens: 256 },
+		{
+			name: "Codex with thinking",
+			thinking: "low",
+			api: "openai-codex-responses",
+			expectedReasoning: "low",
+			expectedMaxTokens: 2304,
+		},
+	];
+
+	for (const row of rows) {
+		const fileModel = row.fileModel;
+		writeSettings(JSON.stringify({
+			model: fileModel ? { provider: fileModel.provider, model: fileModel.id } : undefined,
+			thinking: row.thinking,
+		}));
+		ctx.modelRegistry.find = (provider, id) => {
+			if (fileModel && provider === fileModel.provider && id === fileModel.id) return fileModel;
+			return undefined;
+		};
+		ctx.model.api = row.api ?? API;
+		ctx.model.reasoning = row.reasoning ?? true;
+		ctx.model.maxTokens = 64_000;
+		lastRequest = undefined;
+
+		pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		await pi.commands.get("recap").handler("", ctx);
+
+		if (fileModel) assert.deepEqual(lastRequest?.model, fileModel, `${row.name}: request model`);
+		assert.equal(lastRequest?.kind, "streamSimple", `${row.name}: request kind`);
+		assert.equal(lastRequest.options.reasoning, row.expectedReasoning, `${row.name}: reasoning`);
+		assert.equal(lastRequest.options.maxTokens, row.expectedMaxTokens, `${row.name}: maxTokens`);
+		assert.equal(lastRequest.options.reasoningEffort, undefined, `${row.name}: reasoningEffort`);
 	}
 });
 
