@@ -47,18 +47,19 @@ If focus events cause any weirdness in your terminal, run with `--recap-disable-
 
 ## Model
 
-The recap reuses the active provider's authentication and chooses a cheaper model when available:
+The extension selects the recap model in this order:
 
 1. `--recap-model` when set.
-2. `anthropic/claude-haiku-5-5` for Anthropic sessions.
-3. GPT-6 Luna when the active model is GPT and its provider offers Luna.
-4. The currently active model otherwise.
+2. `model` in `session-recap.json` when set.
+3. `anthropic/claude-haiku-5-5` for Anthropic sessions.
+4. GPT-6 Luna when the active model is GPT and its provider offers Luna.
+5. The currently active model otherwise.
 
 The recap sends no system prompt, no tools and no Agent Skills, and never writes to the prompt cache. Pi saves its system prompt and tools in the session as `system` messages; the recap leaves those out and sends only the conversation. Reasoning is always off: most APIs disable thinking when no reasoning level is requested, and Codex models are sent an explicit `reasoningEffort: "none"` because they would otherwise fall back to the server-side default.
 
 It uses a 30-message window from Pi's current projected context, plus the earliest non-omitted user request on the active branch and the latest active compaction or branch summary. Context edits to that request are honoured, including replacement and omission. Large initial requests and tool results retain their beginning and end.
 
-Custom providers work when they use a built-in pi-ai API type. Pi-only custom handlers are skipped because the standalone compatibility layer cannot route them; use `--recap-model "<provider>/<id>"` to select a supported model.
+Custom providers work when they use a built-in pi-ai API type. Pi-only custom handlers are skipped because the standalone compatibility layer cannot route them; use `--recap-model "<provider>/<id>"` to select a supported model. A recap on a `claude-bridge` model fails because pi-claude-bridge 0.13.2 accepts only one text message in a direct request. Set `model` to a model from a different provider.
 
 ## Install
 
@@ -101,6 +102,24 @@ Filter to just this extension in `~/.pi/agent/settings.json`:
 | `--recap-during-active` | `false` | Allow away recaps while an agent turn is still running, instead of deferring to the end of the turn. |
 | `--recap-disable` | `false` | Disable the automatic recap entirely. `/recap` still works. |
 | `--recap-model "<p/id>"` | automatic | Override model selection, e.g. `anthropic/claude-sonnet-4-6`. |
+
+## Settings
+
+Use `~/.pi/agent/session-recap.json`. If you set `PI_CODING_AGENT_DIR`, use `session-recap.json` in that directory instead.
+
+```json
+{
+  "model": { "provider": "openai-codex", "model": "gpt-6-luna" }
+}
+```
+
+| Key | Description |
+|---|---|
+| `model` | Fixed recap model. Set `provider` to the provider name and `model` to the model ID. |
+
+The extension reads the file at each session start. Run `/reload` to apply an edit. The extension ignores invalid values and shows one warning. It ignores other keys without a warning. If the model is not in the registry, the extension uses the session model.
+
+The extension does not read a per-project file because the recap model receives the transcript.
 
 ## Command
 

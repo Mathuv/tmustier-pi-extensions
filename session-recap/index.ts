@@ -4,11 +4,13 @@
  */
 
 import assert from "node:assert/strict";
-import { statSync, utimesSync } from "node:fs";
+import { readFileSync, statSync, utimesSync } from "node:fs";
+import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { complete, completeSimple } from "@earendil-works/pi-ai/compat";
 import {
 	convertToLlm,
+	getAgentDir,
 	type ContextEditEntry,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -31,7 +33,12 @@ type SavedRecap = {
 	model: string;
 };
 
+type RecapSettings = {
+	model?: string;
+};
+
 const RECAP_KEY = "session-recap";
+const RECAP_SETTINGS_FILE = "session-recap.json";
 
 const DEFAULT_AWAY_SECONDS = 90;
 const DEFAULT_IDLE_SECONDS = 120;
@@ -60,6 +67,48 @@ const FOCUS_ENABLE = "\x1b[?1004h";
 const FOCUS_DISABLE = "\x1b[?1004l";
 const FOCUS_IN_SEQ = "\x1b[I";
 const FOCUS_OUT_SEQ = "\x1b[O";
+
+function loadRecapSettings(): { settings: RecapSettings; problems: string[] } {
+	const settings: RecapSettings = {};
+	const problems: string[] = [];
+	const file = join(getAgentDir(), RECAP_SETTINGS_FILE);
+	let contents: string;
+	try {
+		contents = readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			problems.push("cannot read the file");
+		}
+		return { settings, problems };
+	}
+
+	let data: unknown;
+	try {
+		data = JSON.parse(contents);
+	} catch {
+		problems.push("the file is not valid JSON");
+		return { settings, problems };
+	}
+
+	if (data === null || typeof data !== "object" || Array.isArray(data)) {
+		problems.push("the file must contain a JSON object");
+		return { settings, problems };
+	}
+
+	if ("model" in data) {
+		const model = data.model;
+		if (
+			model !== null && typeof model === "object" && !Array.isArray(model) &&
+			"provider" in model && typeof model.provider === "string" && model.provider.length > 0 &&
+			"model" in model && typeof model.model === "string" && model.model.length > 0
+		) {
+			settings.model = `${model.provider}/${model.model}`;
+		} else {
+			problems.push("model must have non-empty provider and model strings");
+		}
+	}
+	return { settings, problems };
+}
 
 function extractText(content: Message["content"]): string {
 	if (typeof content === "string") return content;
@@ -367,6 +416,7 @@ export default function (pi: ExtensionAPI) {
 	let isBlurred = false;
 	let focusEventsSeen = false;
 	let lastDraftedContext: string | undefined;
+	let recapSettings: RecapSettings = {};
 
 	const flagMilliseconds = (name: string, fallback: number): number => {
 		const seconds = Number(pi.getFlag(name) ?? fallback);
@@ -432,7 +482,7 @@ export default function (pi: ExtensionAPI) {
 		if (showStatus) ctx.ui.setStatus(RECAP_KEY, ctx.ui.theme.fg("dim", "✦ drafting recap…"));
 
 		try {
-			const override = String(pi.getFlag("recap-model") ?? "").trim() || undefined;
+			const override = String(pi.getFlag("recap-model") ?? "").trim() || recapSettings.model;
 			const recap = await generateRecap(recapContext, ctx, override, controller.signal);
 			if (!recap || controller.signal.aborted) return;
 			const currentContext = buildRecapContext(
@@ -615,6 +665,11 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (event, ctx) => {
 		attachFocusReporting(ctx);
+		const { settings, problems } = loadRecapSettings();
+		recapSettings = settings;
+		if (ctx.hasUI && problems.length > 0) {
+			ctx.ui.notify(`session-recap: ${RECAP_SETTINGS_FILE}: ${problems.join("; ")}`, "warning");
+		}
 		if (isDisabled() || !ctx.hasUI) return;
 		// Pi reports a session opened from the command line (`pi -c`, `pi -r`,
 		// `pi --session <file>`, terminal session restore) as "startup"; only an

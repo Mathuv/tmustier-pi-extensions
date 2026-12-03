@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Set a fixed recap model with `model` in the user-level `session-recap.json` file. The `--recap-model` flag takes precedence.
+
 ## [0.6.1] - 2026-11-02
 
 ### Fixed

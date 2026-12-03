@@ -3,7 +3,7 @@
 // only an in-process switch such as /resume reports "resume". Reopening a
 // session with history must draw a recap either way.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,11 +11,27 @@ import { registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import sessionRecap from "../index.ts";
 
+const agentDir = mkdtempSync(join(tmpdir(), "recap-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+test.after(() => rmSync(agentDir, { recursive: true, force: true }));
+
+function writeSettings(contents, symlinkLoop = false) {
+	const file = join(agentDir, "session-recap.json");
+	rmSync(file, { force: true });
+	if (symlinkLoop) {
+		symlinkSync("session-recap.json", file);
+	} else if (contents !== undefined) {
+		writeFileSync(file, contents);
+	}
+}
+
 const API = "recap-startup-test";
 let requests = 0;
+let lastRequest;
 
-function stubStream() {
+function stubStream(model, _context, options) {
 	requests++;
+	lastRequest = { model, options };
 	return {
 		result: async () => ({
 			role: "assistant",
@@ -34,6 +50,7 @@ function makePi() {
 	const saved = [];
 	return {
 		commands,
+		flags,
 		saved,
 		appendEntry(customType, data) {
 			saved.push({ customType, data });
@@ -118,6 +135,94 @@ const history = [
 ];
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+
+const fixedSettings = '{"model":{"provider":"fixed","model":"fixed-model"}}';
+
+test("session-recap.json sets the recap model", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
+	const flagModel = { ...ctx.model, provider: "flag", id: "flag-model" };
+	const router = { ...ctx.model, provider: "router", id: "openai/gpt-x" };
+	const models = [fixed, flagModel, router];
+	const rows = [
+		{ name: "file model", file: fixedSettings, expected: fixed },
+		{ name: "file removed", expected: ctx.model },
+		{ name: "no file", expected: ctx.model },
+		{ name: "automatic recap disabled", file: fixedSettings, disabled: true, expected: fixed },
+		{ name: "flag wins", file: fixedSettings, flag: "flag/flag-model", expected: flagModel },
+		{
+			name: "model id with a slash",
+			file: '{"model":{"provider":"router","model":"openai/gpt-x"}}',
+			expected: router,
+		},
+		{ name: "model not in the registry", file: fixedSettings, unregistered: true, expected: ctx.model },
+	];
+
+	for (const row of rows) {
+		writeSettings(row.file);
+		pi.flags.set("recap-model", row.flag ?? "");
+		pi.flags.set("recap-disable", row.disabled ?? false);
+		ctx.modelRegistry.find = (provider, id) => {
+			if (row.unregistered) return undefined;
+			return models.find((model) => model.provider === provider && model.id === id);
+		};
+		lastRequest = undefined;
+		pi.saved.length = 0;
+
+		pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		await pi.commands.get("recap").handler("", ctx);
+
+		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
+		assert.equal(pi.saved.at(-1)?.data.model, `${row.expected.provider}/${row.expected.id}`, `${row.name}: saved model`);
+	}
+});
+
+test("invalid session-recap.json settings are ignored with one warning", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
+	ctx.modelRegistry.find = (provider, id) => provider === fixed.provider && id === fixed.id ? fixed : undefined;
+	const notifications = [];
+	ctx.ui.notify = (message, type) => notifications.push({ message, type });
+	const rows = [
+		{ name: "invalid JSON", file: "{", warnings: 1, expected: ctx.model },
+		{ name: "not an object", file: "[]", warnings: 1, expected: ctx.model },
+		{ name: "`model` is a string", file: '{"model":"fixed/fixed-model"}', warnings: 1, expected: ctx.model },
+		{ name: "`model` without `model`", file: '{"model":{"provider":"fixed"}}', warnings: 1, expected: ctx.model },
+		{ name: "empty provider", file: '{"model":{"provider":"","model":"fixed-model"}}', warnings: 1, expected: ctx.model },
+		{ name: "symlink loop", symlinkLoop: true, warnings: 1, expected: ctx.model },
+		{
+			name: "other key",
+			file: '{"model":{"provider":"fixed","model":"fixed-model"},"awaySeconds":60}',
+			warnings: 0,
+			expected: fixed,
+		},
+		{ name: "no file", warnings: 0, expected: ctx.model },
+		{ name: "no UI", file: "{", warnings: 0, hasUI: false },
+	];
+
+	for (const row of rows) {
+		writeSettings(row.file, row.symlinkLoop);
+		ctx.hasUI = row.hasUI ?? true;
+		lastRequest = undefined;
+		notifications.length = 0;
+
+		assert.doesNotThrow(() => pi.emit("session_start", { type: "session_start", reason: "new" }, ctx), row.name);
+		await pi.commands.get("recap").handler("", ctx);
+
+		assert.equal(notifications.length, row.warnings, `${row.name}: warning count`);
+		for (const { message, type } of notifications) {
+			assert.equal(type, "warning", `${row.name}: warning type`);
+			assert.match(message, /session-recap\.json/, `${row.name}: warning message`);
+		}
+		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
+	}
+});
 
 test("reopening a session from the command line draws a recap", async () => {
 	requests = 0;
