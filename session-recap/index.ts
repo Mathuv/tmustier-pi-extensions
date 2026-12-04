@@ -4,11 +4,13 @@
  */
 
 import assert from "node:assert/strict";
-import { statSync, utimesSync } from "node:fs";
+import { readFileSync, statSync, utimesSync } from "node:fs";
+import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { complete, completeSimple } from "@earendil-works/pi-ai/compat";
 import {
 	convertToLlm,
+	getAgentDir,
 	type ContextEditEntry,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -31,13 +33,24 @@ type SavedRecap = {
 	model: string;
 };
 
+type RecapThinking = keyof typeof RECAP_THINKING_BUDGETS;
+
+type RecapSettings = {
+	model?: { provider: string; model: string };
+	thinking?: RecapThinking;
+};
+
 const RECAP_KEY = "session-recap";
+const RECAP_SETTINGS_FILE = "session-recap.json";
 
 const DEFAULT_AWAY_SECONDS = 90;
 const DEFAULT_IDLE_SECONDS = 120;
 const ANTHROPIC_RECAP_MODEL = "claude-haiku-5-5";
 const GPT_MODEL_ID = /(?:^|\/)gpt-/;
 const LUNA_RECAP_MODEL = /(?:^|\/)gpt-6-luna(?:$|[@:])/;
+
+// The pi-ai package index does not export DEFAULT_THINKING_BUDGETS from api/simple-options.js.
+const RECAP_THINKING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384 };
 
 // Debounce after a turn ends while blurred, so mid-loop turn_ends (which are
 // immediately followed by the next turn_start) don't trigger drafts.
@@ -60,6 +73,63 @@ const FOCUS_ENABLE = "\x1b[?1004h";
 const FOCUS_DISABLE = "\x1b[?1004l";
 const FOCUS_IN_SEQ = "\x1b[I";
 const FOCUS_OUT_SEQ = "\x1b[O";
+
+function loadRecapSettings(
+	registry: Pick<ExtensionContext["modelRegistry"], "find">,
+): { settings: RecapSettings; problems: string[] } {
+	const settings: RecapSettings = {};
+	const problems: string[] = [];
+	const file = join(getAgentDir(), RECAP_SETTINGS_FILE);
+	let contents: string;
+	try {
+		contents = readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			problems.push("cannot read the file");
+		}
+		return { settings, problems };
+	}
+
+	let data: unknown;
+	try {
+		data = JSON.parse(contents);
+	} catch {
+		problems.push("the file is not valid JSON");
+		return { settings, problems };
+	}
+
+	if (data === null || typeof data !== "object" || Array.isArray(data)) {
+		problems.push("the file must contain a JSON object");
+		return { settings, problems };
+	}
+
+	if ("model" in data) {
+		const model = data.model;
+		if (
+			model !== null && typeof model === "object" && !Array.isArray(model) &&
+			"provider" in model && typeof model.provider === "string" && model.provider.length > 0 &&
+			"model" in model && typeof model.model === "string" && model.model.length > 0
+		) {
+			settings.model = { provider: model.provider, model: model.model };
+			// Keep the model because a provider can add it after the session start.
+			if (registry.find(model.provider, model.model) === undefined) {
+				problems.push(`model ${model.provider}/${model.model} is not known to Pi`);
+			}
+		} else {
+			problems.push("model must have non-empty provider and model strings");
+		}
+	}
+
+	if ("thinking" in data) {
+		const thinking = data.thinking;
+		if (typeof thinking === "string" && Object.hasOwn(RECAP_THINKING_BUDGETS, thinking)) {
+			settings.thinking = thinking as RecapThinking;
+		} else {
+			problems.push(`thinking must be one of: ${Object.keys(RECAP_THINKING_BUDGETS).join(", ")}`);
+		}
+	}
+	return { settings, problems };
+}
 
 function extractText(content: Message["content"]): string {
 	if (typeof content === "string") return content;
@@ -180,12 +250,16 @@ export function hasMeaningfulActivity(entries: ProjectedSessionEntry[]): boolean
 export function selectRecapModel(
 	activeModel: Model | undefined,
 	overrideSpec: string | undefined,
+	fileModel: RecapSettings["model"],
 	registry: Pick<ExtensionContext["modelRegistry"], "find" | "getAvailable">,
 ): Model | undefined {
 	if (overrideSpec) {
 		const slash = overrideSpec.indexOf("/");
 		if (slash <= 0) return activeModel;
 		return registry.find(overrideSpec.slice(0, slash), overrideSpec.slice(slash + 1)) ?? activeModel;
+	}
+	if (fileModel) {
+		return registry.find(fileModel.provider, fileModel.model) ?? activeModel;
 	}
 	if (!activeModel) return undefined;
 
@@ -203,9 +277,11 @@ async function generateRecap(
 	recapContext: RecapContext,
 	ctx: ExtensionContext,
 	overrideSpec: string | undefined,
+	fileModel: RecapSettings["model"],
+	thinking: RecapThinking | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<SavedRecap | undefined> {
-	const model = selectRecapModel(ctx.model, overrideSpec, ctx.modelRegistry);
+	const model = selectRecapModel(ctx.model, overrideSpec, fileModel, ctx.modelRegistry);
 	if (!model) return undefined;
 
 	// Ambient-auth providers can succeed without returning an API key.
@@ -245,10 +321,18 @@ async function generateRecap(
 
 	let response;
 	try {
-		// Recaps never need reasoning; skipping it keeps each away-timer fire cheap.
-		response = NEEDS_EXPLICIT_REASONING_OFF.has(model.api)
-			? await complete(requestModel, context, { ...options, reasoningEffort: "none" })
-			: await completeSimple(requestModel, context, options);
+		// Use reasoning only if the user sets a level and the model supports it.
+		if (thinking && model.reasoning) {
+			response = await completeSimple(requestModel, context, {
+				...options,
+				reasoning: thinking,
+				maxTokens: Math.min(options.maxTokens + RECAP_THINKING_BUDGETS[thinking], model.maxTokens),
+			});
+		} else if (NEEDS_EXPLICIT_REASONING_OFF.has(model.api)) {
+			response = await complete(requestModel, context, { ...options, reasoningEffort: "none" });
+		} else {
+			response = await completeSimple(requestModel, context, options);
+		}
 	} catch (err) {
 		// completeSimple cannot route custom handlers registered only inside Pi.
 		if (err instanceof Error && err.message.startsWith("No API provider registered for api:")) {
@@ -367,6 +451,7 @@ export default function (pi: ExtensionAPI) {
 	let isBlurred = false;
 	let focusEventsSeen = false;
 	let lastDraftedContext: string | undefined;
+	let recapSettings: RecapSettings = {};
 
 	const flagMilliseconds = (name: string, fallback: number): number => {
 		const seconds = Number(pi.getFlag(name) ?? fallback);
@@ -433,7 +518,7 @@ export default function (pi: ExtensionAPI) {
 
 		try {
 			const override = String(pi.getFlag("recap-model") ?? "").trim() || undefined;
-			const recap = await generateRecap(recapContext, ctx, override, controller.signal);
+			const recap = await generateRecap(recapContext, ctx, override, recapSettings.model, recapSettings.thinking, controller.signal);
 			if (!recap || controller.signal.aborted) return;
 			const currentContext = buildRecapContext(
 				ctx.sessionManager.buildSessionProjection().entries,
@@ -615,6 +700,11 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (event, ctx) => {
 		attachFocusReporting(ctx);
+		const { settings, problems } = loadRecapSettings(ctx.modelRegistry);
+		recapSettings = settings;
+		if (ctx.hasUI && problems.length > 0) {
+			ctx.ui.notify(`session-recap: ${RECAP_SETTINGS_FILE}: ${problems.join("; ")}`, "warning");
+		}
 		if (isDisabled() || !ctx.hasUI) return;
 		// Pi reports a session opened from the command line (`pi -c`, `pi -r`,
 		// `pi --session <file>`, terminal session restore) as "startup"; only an

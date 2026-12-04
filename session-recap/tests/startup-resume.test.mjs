@@ -3,7 +3,7 @@
 // only an in-process switch such as /resume reports "resume". Reopening a
 // session with history must draw a recap either way.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,21 +11,41 @@ import { registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import sessionRecap from "../index.ts";
 
+const agentDir = mkdtempSync(join(tmpdir(), "recap-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+test.after(() => rmSync(agentDir, { recursive: true, force: true }));
+
+function writeSettings(contents, symlinkLoop = false) {
+	const file = join(agentDir, "session-recap.json");
+	rmSync(file, { force: true });
+	if (symlinkLoop) {
+		symlinkSync("session-recap.json", file);
+	} else if (contents !== undefined) {
+		writeFileSync(file, contents);
+	}
+}
+
 const API = "recap-startup-test";
 let requests = 0;
+let lastRequest;
 
-function stubStream() {
-	requests++;
-	return {
-		result: async () => ({
-			role: "assistant",
-			content: [{ type: "text", text: "Fixing the bridge integration. Next: rerun the suite." }],
-			stopReason: "stop",
-		}),
+function stubStream(kind) {
+	return (model, _context, options) => {
+		requests++;
+		lastRequest = { kind, model, options };
+		return {
+			result: async () => ({
+				role: "assistant",
+				content: [{ type: "text", text: "Fixing the bridge integration. Next: rerun the suite." }],
+				stopReason: "stop",
+			}),
+		};
 	};
 }
 
-registerApiProvider({ api: API, stream: stubStream, streamSimple: stubStream });
+for (const api of [API, "openai-codex-responses"]) {
+	registerApiProvider({ api, stream: stubStream("stream"), streamSimple: stubStream("streamSimple") });
+}
 
 function makePi() {
 	const handlers = new Map();
@@ -34,6 +54,7 @@ function makePi() {
 	const saved = [];
 	return {
 		commands,
+		flags,
 		saved,
 		appendEntry(customType, data) {
 			saved.push({ customType, data });
@@ -118,6 +139,239 @@ const history = [
 ];
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+
+const fixedSettings = '{"model":{"provider":"fixed","model":"fixed-model"}}';
+
+test("session-recap.json sets the recap model", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
+	const flagModel = { ...ctx.model, provider: "flag", id: "flag-model" };
+	const router = { ...ctx.model, provider: "router", id: "openai/gpt-x" };
+	const slashProvider = { ...ctx.model, provider: "router/openai", id: "gpt-x" };
+	const models = [fixed, flagModel, router, slashProvider];
+	const rows = [
+		{ name: "file model", file: fixedSettings, expected: fixed },
+		{ name: "file removed", fileBefore: fixedSettings, expected: ctx.model },
+		{ name: "automatic recap disabled", file: fixedSettings, disabled: true, expected: fixed },
+		{ name: "flag wins", file: fixedSettings, flag: "flag/flag-model", expected: flagModel },
+		{
+			name: "model id with a slash",
+			file: '{"model":{"provider":"router","model":"openai/gpt-x"}}',
+			expected: router,
+		},
+		{
+			name: "provider with a slash",
+			file: '{"model":{"provider":"router/openai","model":"gpt-x"}}',
+			expected: slashProvider,
+		},
+		{ name: "model not in the registry", file: fixedSettings, unregistered: true, expected: ctx.model },
+	];
+
+	for (const row of rows) {
+		pi.flags.set("recap-model", row.flag ?? "");
+		pi.flags.set("recap-disable", row.disabled ?? false);
+		ctx.modelRegistry.find = (provider, id) => {
+			if (row.unregistered) return undefined;
+			return models.find((model) => model.provider === provider && model.id === id);
+		};
+		if (row.fileBefore !== undefined) {
+			writeSettings(row.fileBefore);
+			pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		}
+		writeSettings(row.file);
+		lastRequest = undefined;
+		pi.saved.length = 0;
+
+		pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		await pi.commands.get("recap").handler("", ctx);
+
+		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
+		assert.equal(pi.saved.at(-1)?.data.model, `${row.expected.provider}/${row.expected.id}`, `${row.name}: saved model`);
+	}
+});
+
+test("invalid session-recap.json settings are ignored with one warning", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	ctx.model.reasoning = true;
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model" };
+	const late = { ...fixed, id: "late-model" };
+	let lateKnown = false;
+	ctx.modelRegistry.find = (provider, id) => {
+		if (provider === fixed.provider && id === fixed.id) return fixed;
+		if (lateKnown && provider === late.provider && id === late.id) return late;
+		return undefined;
+	};
+	const unknownSettings = '{"model":{"provider":"fixed","model":"unknown-model"}}';
+	const notifications = [];
+	ctx.ui.notify = (message, type) => notifications.push({ message, type });
+	const rows = [
+		{ name: "invalid JSON", file: "{", warnings: 1, expected: ctx.model },
+		{ name: "not an object", file: "[]", warnings: 1, expected: ctx.model },
+		{ name: "`model` is a string", file: '{"model":"fixed/fixed-model"}', warnings: 1, expected: ctx.model },
+		{
+			name: "`model` without `model`",
+			file: '{"model":{"provider":"fixed"}}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model must have non-empty provider and model strings",
+			expected: ctx.model,
+		},
+		{
+			name: "empty provider",
+			file: '{"model":{"provider":"","model":"fixed-model"}}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model must have non-empty provider and model strings",
+			expected: ctx.model,
+		},
+		{ name: "symlink loop", symlinkLoop: true, warnings: 1, expected: ctx.model },
+		{
+			name: "other key",
+			file: '{"model":{"provider":"fixed","model":"fixed-model"},"awaySeconds":60}',
+			warnings: 0,
+			expected: fixed,
+		},
+		{ name: "no file", warnings: 0, expected: ctx.model },
+		{ name: "no UI", file: "{", warnings: 0, hasUI: false },
+		{
+			name: "level outside the list",
+			file: '{"thinking":"xhigh"}',
+			warnings: 1,
+			expected: ctx.model,
+			maxTokens: 256,
+		},
+		{ name: "inherited key", file: '{"thinking":"toString"}', warnings: 1, expected: ctx.model },
+		{ name: "two problems", file: '{"model":"bad","thinking":["low"]}', warnings: 1, expected: ctx.model },
+		{
+			name: "one problem, one valid value",
+			file: '{"model":"bad","thinking":"low"}',
+			warnings: 1,
+			expected: ctx.model,
+			reasoning: "low",
+		},
+		{
+			name: "known file model, invalid thinking",
+			file: '{"model":{"provider":"fixed","model":"fixed-model"},"thinking":"bad"}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: thinking must be one of: minimal, low, medium, high",
+			expected: fixed,
+		},
+		{
+			name: "unknown file model",
+			file: unknownSettings,
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi",
+			expected: ctx.model,
+		},
+		{
+			name: "unknown file model and a second problem",
+			file: '{"model":{"provider":"fixed","model":"unknown-model"},"thinking":"bad"}',
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi; thinking must be one of: minimal, low, medium, high",
+			expected: ctx.model,
+		},
+		{ name: "unknown file model, no UI", file: unknownSettings, warnings: 0, hasUI: false },
+		{
+			name: "unknown file model, flag set",
+			file: unknownSettings,
+			flag: "fixed/fixed-model",
+			warnings: 1,
+			message: "session-recap: session-recap.json: model fixed/unknown-model is not known to Pi",
+			expected: fixed,
+		},
+		{
+			name: "file model known after the session start",
+			file: '{"model":{"provider":"fixed","model":"late-model"}}',
+			warnings: 1,
+			expected: late,
+		},
+	];
+
+	for (const row of rows) {
+		writeSettings(row.file, row.symlinkLoop);
+		pi.flags.set("recap-model", row.flag ?? "");
+		ctx.hasUI = row.hasUI ?? true;
+		lastRequest = undefined;
+		notifications.length = 0;
+
+		lateKnown = false;
+		assert.doesNotThrow(() => pi.emit("session_start", { type: "session_start", reason: "new" }, ctx), row.name);
+		assert.equal(notifications.length, row.warnings, `${row.name}: warning count at session start`);
+		lateKnown = true;
+		await pi.commands.get("recap").handler("", ctx);
+
+		assert.equal(notifications.length, row.warnings, `${row.name}: warning count after /recap`);
+		for (const { message, type } of notifications) {
+			assert.equal(type, "warning", `${row.name}: warning type`);
+			assert.match(message, /session-recap\.json/, `${row.name}: warning message`);
+			if (row.message !== undefined) assert.equal(message, row.message, `${row.name}: warning message`);
+		}
+		assert.deepEqual(lastRequest?.model, row.expected, `${row.name}: request model`);
+		assert.equal(lastRequest?.options.reasoning, row.reasoning, `${row.name}: reasoning`);
+		if (row.maxTokens !== undefined) {
+			assert.equal(lastRequest?.options.maxTokens, row.maxTokens, `${row.name}: maxTokens`);
+		}
+	}
+});
+
+test("the thinking setting turns reasoning on and raises the token cap", async (t) => {
+	t.after(() => writeSettings(undefined));
+	const pi = makePi();
+	sessionRecap(pi);
+	const { ctx } = makeCtx(history);
+	const fixed = { ...ctx.model, provider: "fixed", id: "fixed-model", reasoning: true, maxTokens: 4096 };
+	const rows = [
+		{ name: "minimal", thinking: "minimal", expectedReasoning: "minimal", expectedMaxTokens: 1280 },
+		{ name: "low", thinking: "low", expectedReasoning: "low", expectedMaxTokens: 2304 },
+		{ name: "medium", thinking: "medium", expectedReasoning: "medium", expectedMaxTokens: 8448 },
+		{ name: "high", thinking: "high", expectedReasoning: "high", expectedMaxTokens: 16640 },
+		{
+			name: "cap at the model limit",
+			thinking: "high",
+			fileModel: fixed,
+			reasoning: false,
+			expectedReasoning: "high",
+			expectedMaxTokens: 4096,
+		},
+		{ name: "model without reasoning", thinking: "low", reasoning: false, expectedMaxTokens: 256 },
+		{
+			name: "Codex with thinking",
+			thinking: "low",
+			api: "openai-codex-responses",
+			expectedReasoning: "low",
+			expectedMaxTokens: 2304,
+		},
+	];
+
+	for (const row of rows) {
+		const fileModel = row.fileModel;
+		writeSettings(JSON.stringify({
+			model: fileModel ? { provider: fileModel.provider, model: fileModel.id } : undefined,
+			thinking: row.thinking,
+		}));
+		ctx.modelRegistry.find = (provider, id) => {
+			if (fileModel && provider === fileModel.provider && id === fileModel.id) return fileModel;
+			return undefined;
+		};
+		ctx.model.api = row.api ?? API;
+		ctx.model.reasoning = row.reasoning ?? true;
+		ctx.model.maxTokens = 64_000;
+		lastRequest = undefined;
+
+		pi.emit("session_start", { type: "session_start", reason: "new" }, ctx);
+		await pi.commands.get("recap").handler("", ctx);
+
+		if (fileModel) assert.deepEqual(lastRequest?.model, fileModel, `${row.name}: request model`);
+		assert.equal(lastRequest?.kind, "streamSimple", `${row.name}: request kind`);
+		assert.equal(lastRequest.options.reasoning, row.expectedReasoning, `${row.name}: reasoning`);
+		assert.equal(lastRequest.options.maxTokens, row.expectedMaxTokens, `${row.name}: maxTokens`);
+		assert.equal(lastRequest.options.reasoningEffort, undefined, `${row.name}: reasoningEffort`);
+	}
+});
 
 test("reopening a session from the command line draws a recap", async () => {
 	requests = 0;
